@@ -3,6 +3,7 @@ name: Deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   id-token: write
@@ -15,14 +16,9 @@ env:
   ARM_USE_OIDC: "true"
   TF_IN_AUTOMATION: "true"
 
-# All jobs run on self-hosted runners: see build.yml's top-of-file comment.
-#
-# Only triggers on push to main, i.e. after a PR merges -- the PR review is
-# the approval gate here, unlike terraform.yml's apply (workflow_dispatch
-# only, a human explicitly running it is *that* workflow's approval gate).
-# The two are deliberately different: terraform.yml is for infra-only
-# changes an operator wants to review as a plan first; this is the "ship the
-# app" pipeline requested to run automatically on every merge.
+# Dev deployment runs on GitHub-hosted runners; ACR Tasks builds the images.
+# Pushes to main deploy automatically; workflow_dispatch allows a manual
+# deployment from main or develop, both of which have Azure OIDC credentials.
 #
 # Four phases:
 #   1. prepare: reads the registry login server and the Container Apps
@@ -32,8 +28,8 @@ env:
 #      environment exists, so the web image's backend URLs (build args,
 #      baked in at build time -- see apps/web/Dockerfile) can be computed
 #      before deploy_services has ever been applied with this commit's images.
-#   2. build-and-push: every crepro-* image, tagged with this commit's SHA,
-#      pushed to ACR. Must finish before apply, or the Container Apps it
+#   2. build-and-push: ACR builds every crepro-* image tagged with this
+#      commit's SHA. Must finish before apply, or the Container Apps it
 #      updates/creates would reference an image that doesn't exist yet.
 #   3. apply: terraform apply -var deploy_services=true -var image_tag=<sha>.
 #      Deliberately never applies deploy_services=false in this workflow:
@@ -43,7 +39,7 @@ env:
 #   4. smoke-test: confirms the new revisions actually came up healthy.
 jobs:
   prepare:
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
@@ -52,11 +48,21 @@ jobs:
       acr_login_server: ${{ steps.tf-out.outputs.acr_login_server }}
       default_domain: ${{ steps.tf-out.outputs.default_domain }}
     steps:
+      - name: Check deployment branch
+        env:
+          DEPLOY_REF: ${{ github.ref }}
+        run: |
+          case "$DEPLOY_REF" in
+            refs/heads/main|refs/heads/develop) ;;
+            *) echo "::error::Dev deployment must run from main or develop"; exit 1 ;;
+          esac
+
       - uses: actions/checkout@v7
 
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "~> 1.9"
+          terraform_wrapper: false
 
       - name: Terraform init
         run: terraform init -backend-config=backend.hcl
@@ -70,9 +76,10 @@ jobs:
 
   build-and-push:
     needs: prepare
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         target:
           - name: identity
@@ -93,26 +100,8 @@ jobs:
           - name: web
             image: crepro-web
             dockerfile: apps/web/Dockerfile
-            # NEXT_PUBLIC_* are inlined into the bundle at build time, so the
-            # backend URLs have to be known here, not as Container App env
-            # vars (apps.tf has a longer note on why). Underscored key, not
-            # "build-args": GitHub Actions' dot notation can't address a
-            # hyphenated property (parses as subtraction).
-            build_args: |
-              NEXT_PUBLIC_API_URL=https://ca-crepro-backend.${{ needs.prepare.outputs.default_domain }}
-              NEXT_PUBLIC_IDENTITY_URL=https://ca-crepro-identity.${{ needs.prepare.outputs.default_domain }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Ensure Azure CLI is installed
-        shell: powershell
-        run: |
-          if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-            $ProgressPreference = 'SilentlyContinue'
-            Invoke-WebRequest -Uri https://aka.ms/installazurecliwindows -OutFile "$env:RUNNER_TEMP\AzureCLI.msi"
-            Start-Process msiexec.exe -ArgumentList "/I `"$env:RUNNER_TEMP\AzureCLI.msi`" /quiet" -Wait
-            Remove-Item "$env:RUNNER_TEMP\AzureCLI.msi"
-          }
 
       - uses: azure/login@v3
         with:
@@ -120,29 +109,27 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: ACR login
-        shell: bash
-        run: az acr login --name "$(cut -d. -f1 <<< '${{ needs.prepare.outputs.acr_login_server }}')"
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Build and push ${{ matrix.target.image }}
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ${{ matrix.target.dockerfile }}
-          push: true
-          tags: ${{ needs.prepare.outputs.acr_login_server }}/${{ matrix.target.image }}:${{ github.sha }}
-          build-args: ${{ matrix.target.build_args }}
-          # Same scope as build.yml/security.yml's matrix (by service name,
-          # not ACR repo name) so this reuses the layer cache they populated
-          # building the same commit, instead of rebuilding from scratch.
-          cache-from: type=gha,scope=${{ matrix.target.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.target.name }}
+      - name: Build and push ${{ matrix.target.image }} in ACR
+        env:
+          ACR_LOGIN_SERVER: ${{ needs.prepare.outputs.acr_login_server }}
+          DEFAULT_DOMAIN: ${{ needs.prepare.outputs.default_domain }}
+          TARGET_NAME: ${{ matrix.target.name }}
+          IMAGE: ${{ matrix.target.image }}
+          DOCKERFILE: ${{ matrix.target.dockerfile }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$TARGET_NAME" == "web" ]]; then
+            args+=(--build-arg "NEXT_PUBLIC_API_URL=https://ca-crepro-backend.$DEFAULT_DOMAIN")
+            args+=(--build-arg "NEXT_PUBLIC_IDENTITY_URL=https://ca-crepro-identity.$DEFAULT_DOMAIN")
+          fi
+          az acr build --registry "${ACR_LOGIN_SERVER%%.*}" \
+            --file "$DOCKERFILE" --image "$IMAGE:$GITHUB_SHA" \
+            --platform linux/amd64 "${args[@]}" .
 
   apply:
     needs: build-and-push
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
@@ -168,7 +155,7 @@ jobs:
 
   smoke-test:
     needs: apply
-    runs-on: self-hosted
+    runs-on: ubuntu-24.04
     defaults:
       run:
         shell: bash
@@ -179,6 +166,7 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "~> 1.9"
+          terraform_wrapper: false
 
       - name: Terraform init
         run: terraform init -backend-config=backend.hcl

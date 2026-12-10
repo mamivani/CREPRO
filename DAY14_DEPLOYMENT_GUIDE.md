@@ -5,11 +5,11 @@
 > resource group `rg-crepro-dev`). Future deployment work should extend that Terraform instead of
 > re-running Phase 3 as written here.
 >
-> **Update:** steps 5-7 of section 3.2 (build/push images, `terraform apply -var deploy_services=true`,
-> smoke tests) now run automatically in [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml)
-> on every push to `main` (i.e. after a PR merges) -- including `apps/web`, the frontend, deployed as
-> `ca-crepro-web`. The manual steps below are still accurate for a one-off/local deploy (e.g. from a
-> laptop with `az login`), but routine deployment no longer needs them run by hand.
+> **Update:** [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) deploys dev on pushes
+> to `main`, or by manual dispatch on `main` or `develop`. GitHub-hosted runners submit image
+> builds to ACR Tasks, then Terraform deploys the SHA-tagged images and runs smoke tests.
+> The other non-production CI and Terraform jobs also use GitHub-hosted runners; self-hosted
+> runners are reserved for production.
 
 ## Overview
 
@@ -135,40 +135,25 @@ Day 14 additions (`apps.tf`, `observability.tf`), gated by `deploy_services` (de
 
 ### 3.2 Deployment Steps
 
-```bash
-# 1. Set up Azure CLI
-az login
-az account set --subscription YOUR-SUBSCRIPTION-ID
+1. Enable the CREPRO Azure subscription and ensure the Terraform backend in
+   `infra/terraform/environments/dev/backend.hcl` and foundation resources exist. Configure the
+   repository's Azure OIDC credentials and Terraform secrets. The Azure identity must be able to
+   queue ACR Tasks builds and apply Terraform.
+2. For a new environment only, review the plan and bootstrap the foundation via the Terraform
+   workflow with `deploy_services=false`. **Do not use this setting on an existing service
+   deployment:** it removes the Container Apps and jobs. Initialize the private PostgreSQL schema
+   from inside the VNet as described in the known gaps below.
+3. Merge to `main`, or dispatch the dev deployment manually from `main` or `develop`:
 
-# 2. Initialize Terraform (state backend from backend.hcl)
-cd infra/terraform/environments/dev
-terraform init -backend-config=backend.hcl
+   ```bash
+   gh workflow run deploy.yml --ref develop
+   ```
 
-# 3. Apply the foundation first (no images needed yet)
-export TF_VAR_erp_password="YOUR-ERP-PASSWORD"   # stored in Key Vault as erp-password
-terraform apply
-
-# 4. Initialize database schema (Postgres is private: run from inside the VNet or via a jump host)
-psql "host=$(terraform output -raw postgres_fqdn) user=creproadmin dbname=crepro sslmode=require" -f infrastructure/database/01-adapter-ledger-schema.sql
-
-# 5. Build and push the images (names: crepro-<service>; build context is the repo root)
-ACR=$(terraform output -raw container_registry_login_server)
-az acr login --name "${ACR%%.*}"
-for svc in identity tenant property lease reservation payment document utility maintenance reporting erp_adapter erp_reconciliation; do
-  name=${svc//_/-}
-  docker build -f "services/$svc/Dockerfile" -t "$ACR/crepro-$name:$IMAGE_TAG" .
-  docker push "$ACR/crepro-$name:$IMAGE_TAG"
-done
-
-# 6. Deploy services, jobs and Dapr components
-export TF_VAR_dev_tenant_id="TENANT-UUID"
-export TF_VAR_erp_base_url="https://erp.example.com"
-terraform apply -var deploy_services=true -var image_tag="$IMAGE_TAG" -var alert_email="you@example.com"
-
-# 7. Smoke tests
-export SMOKE_SERVICE_URLS="$(terraform output -json service_urls)"
-python -m pytest tests/smoke -v
-```
+   ACR builds the identity, backend, ERP adapter, reconciliation, ERP stub and web images. The
+   workflow applies Terraform with `deploy_services=true`, the commit SHA as the image tag, and
+   the configured tenant and passwords, then checks the public health endpoints.
+4. Inspect the Actions run and the smoke-test results. A successful image build alone does not
+   mean the application or private-database-dependent workflows are healthy.
 
 Known gaps for this phase:
 - DLQ replay runs in the reconciliation jobs. The jobs have no Dapr sidecar, so DLQ events live in the
